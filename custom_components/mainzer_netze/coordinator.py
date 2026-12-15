@@ -2,7 +2,8 @@
 
 One update cycle: (skip if yesterday's data is already in) -> login ->
 per meter: initData -> per feature: fetch new quarter-hours (if the portal has
-any beyond our last imported hour) -> import hourly statistics -> logout.
+any beyond our last imported hour) -> import hourly statistics -> derive the
+cost statistic (if a price is configured, recorder only) -> logout.
 
 The portal delivers data once a day, covering up to the previous midnight, so
 after the morning import every further hourly tick is a no-op without network
@@ -19,6 +20,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util.unit_conversion import EnergyConverter
 
 from .api import (
     Feature,
@@ -29,18 +31,36 @@ from .api import (
     MeterDetails,
     split_range,
 )
-from .const import DOMAIN, PORTAL_TZ, REFETCH_DAYS, UPDATE_INTERVAL
+from .const import (
+    CONF_FEED_IN_PRICE,
+    CONF_PURCHASE_PRICE,
+    DOMAIN,
+    PORTAL_TZ,
+    REFETCH_DAYS,
+    UPDATE_INTERVAL,
+)
 from .statistics import (
     UNIT_MAP,
     DayTotal,
+    PriceKind,
     aggregate_hourly,
+    async_get_hourly_states,
     async_get_last_statistic_start,
     async_get_sum_before,
+    async_import_cost_statistics,
     async_import_statistics,
+    async_wait_for_recorder,
+    build_cost_statistics,
     build_statistics,
+    cost_statistic_id_for,
+    cost_statistic_name,
     last_complete_day,
+    price_kind,
     statistic_id_for,
+    to_kwh,
 )
+
+_EPOCH = datetime(2000, 1, 1, tzinfo=PORTAL_TZ)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -110,6 +130,15 @@ class MainzerNetzeCoordinator(DataUpdateCoordinator[MainzerNetzeData]):
             update_interval=UPDATE_INTERVAL,
         )
         self.client = client
+        # Options changes reload the entry, so reading them once is enough.
+        self.prices: dict[PriceKind, float] = {
+            kind: float(entry.options[key])
+            for kind, key in (
+                (PriceKind.PURCHASE, CONF_PURCHASE_PRICE),
+                (PriceKind.FEED_IN, CONF_FEED_IN_PRICE),
+            )
+            if entry.options.get(key) is not None
+        }
         self._meters: list[Meter] | None = None
         self._unsupported_units_logged: set[str] = set()
 
@@ -165,8 +194,55 @@ class MainzerNetzeCoordinator(DataUpdateCoordinator[MainzerNetzeData]):
                     )
                 continue
             prev_state = previous.features.get(feature.feature_id) if previous else None
-            states[feature.feature_id] = await self._async_update_feature(details, feature, prev_state)
+            state = await self._async_update_feature(details, feature, prev_state)
+            await self._async_update_cost(details, state)
+            states[feature.feature_id] = state
         return states
+
+    def cost_statistic_id(self, state: FeatureState) -> str | None:
+        """Id of the money statistic kept for a series, or None without a matching price."""
+        kind = price_kind(state.feature.feature_id, state.feature.display_name)
+        if kind is None or kind not in self.prices:
+            return None
+        if UNIT_MAP[state.feature.unit][1] != EnergyConverter.UNIT_CLASS:
+            return None  # prices are per kWh
+        return cost_statistic_id_for(state.statistic_id, kind)
+
+    async def _async_update_cost(self, details: MeterDetails, state: FeatureState) -> None:
+        """Derives new cost hours from the energy statistic (no portal access).
+
+        Without a cost statistic yet, the whole energy history is priced.
+        Otherwise the same refetch window as for the energy is recomputed, so
+        operator corrections reach the costs too. Earlier hours keep the price
+        they were computed with, so a price change does not rewrite history
+        (the options flow's "recalculate" does that).
+        """
+        cost_id = self.cost_statistic_id(state)
+        if cost_id is None:
+            return
+        kind = price_kind(state.feature.feature_id, state.feature.display_name)
+        assert kind is not None
+        # Energy rows of this cycle are only queued; wait until they are written.
+        if not await async_wait_for_recorder(self.hass):
+            return  # retried next cycle
+        energy_last = await async_get_last_statistic_start(self.hass, state.statistic_id)
+        if energy_last is None:
+            return
+        cost_last = await async_get_last_statistic_start(self.hass, cost_id)
+        if cost_last is not None and cost_last >= energy_last:
+            return
+
+        if cost_last is None:
+            start, base_sum = _EPOCH, 0.0
+        else:
+            start = local_midnight(cost_last) - timedelta(days=REFETCH_DAYS)
+            base_sum = await async_get_sum_before(self.hass, cost_id, start)
+        hourly = await async_get_hourly_states(self.hass, state.statistic_id, start)
+        hourly_kwh = [(hour, to_kwh(value, state.feature.unit)) for hour, value in hourly]
+        rows, _ = build_cost_statistics(hourly_kwh, self.prices[kind], base_sum)
+        name = cost_statistic_name(f"{details.name} {state.feature.display_name}", kind)
+        _LOGGER.debug("Importing %d cost hours for %s from %s", len(rows), cost_id, start)
+        async_import_cost_statistics(self.hass, cost_id, name, self.hass.config.currency, rows)
 
     async def _async_update_feature(
         self, details: MeterDetails, feature: Feature, previous: FeatureState | None

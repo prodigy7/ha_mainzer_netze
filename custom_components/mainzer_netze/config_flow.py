@@ -7,9 +7,16 @@ from collections.abc import Mapping
 from typing import Any
 
 import probatio
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.components.recorder import get_instance
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlowWithReload
+from homeassistant.const import UnitOfEnergy
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -22,7 +29,15 @@ from .api import (
     MainzerNetzeConnectionError,
     MainzerNetzeError,
 )
-from .const import CONF_PASSWORD, CONF_USERNAME, DOMAIN
+from .const import (
+    CONF_FEED_IN_PRICE,
+    CONF_PASSWORD,
+    CONF_PURCHASE_PRICE,
+    CONF_RECALCULATE_COSTS,
+    CONF_USERNAME,
+    DOMAIN,
+)
+from .statistics import COST_SUFFIX, async_wait_for_recorder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +58,11 @@ class MainzerNetzeConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handles setup and reauthentication via the UI."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> MainzerNetzeOptionsFlow:
+        return MainzerNetzeOptionsFlow()
 
     async def _async_validate(self, username: str, password: str) -> str | None:
         """Logs in once and checks that meters are visible. Returns an error key or None."""
@@ -110,3 +130,54 @@ class MainzerNetzeConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders={"username": entry.data[CONF_USERNAME]},
             errors=errors,
         )
+
+
+def _price_selector(currency: str) -> NumberSelector:
+    return NumberSelector(
+        NumberSelectorConfig(
+            min=0,
+            max=10,
+            step="any",
+            mode=NumberSelectorMode.BOX,
+            unit_of_measurement=f"{currency}/{UnitOfEnergy.KILO_WATT_HOUR}",
+        )
+    )
+
+
+class MainzerNetzeOptionsFlow(OptionsFlowWithReload):
+    """Energy prices for the derived cost statistics. Saving reloads the entry."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            options = {k: v for k, v in user_input.items() if k != CONF_RECALCULATE_COSTS and v is not None}
+            if user_input.get(CONF_RECALCULATE_COSTS):
+                await self._async_clear_cost_statistics()
+            return self.async_create_entry(data=options)
+
+        currency = self.hass.config.currency
+        schema = probatio.Schema(
+            {
+                probatio.Optional(CONF_PURCHASE_PRICE): _price_selector(currency),
+                probatio.Optional(CONF_FEED_IN_PRICE): _price_selector(currency),
+                probatio.Optional(CONF_RECALCULATE_COSTS, default=False): BooleanSelector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(schema, self.config_entry.options),
+        )
+
+    async def _async_clear_cost_statistics(self) -> None:
+        """Deletes the derived money statistics; the reload rebuilds them with the current prices."""
+        coordinator = getattr(self.config_entry, "runtime_data", None)
+        if coordinator is None or not coordinator.data:
+            return
+        statistic_ids = [
+            f"{feature_state.statistic_id}{suffix}"
+            for meter_state in coordinator.data.values()
+            for feature_state in meter_state.features.values()
+            for suffix in COST_SUFFIX.values()
+        ]
+        get_instance(self.hass).async_clear_statistics(statistic_ids)
+        # Make sure the deletion is done before the reload re-imports.
+        await async_wait_for_recorder(self.hass)

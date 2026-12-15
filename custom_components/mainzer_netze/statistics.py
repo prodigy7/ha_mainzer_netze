@@ -5,12 +5,20 @@ sensor state would attribute yesterday's consumption to "now". Instead,
 readings are imported as external hourly statistics with their real
 timestamps (same approach as HA's Tibber integration), which the Energy
 dashboard can use directly.
+
+With a price configured, a matching cost (or feed-in compensation) statistic
+is derived from the imported energy statistic. The Energy dashboard does not
+allow a fixed price for external statistics, it only accepts such a ready-made
+cost statistic.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
 from typing import cast
 
 from homeassistant.components.recorder import get_instance
@@ -24,6 +32,7 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
     statistics_during_period,
 )
+from homeassistant.components.recorder.tasks import SynchronizeTask
 from homeassistant.const import UnitOfEnergy, UnitOfVolume
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -41,9 +50,37 @@ UNIT_MAP: dict[str, tuple[str, str]] = {
     "m³": (UnitOfVolume.CUBIC_METERS, VolumeConverter.UNIT_CLASS),
 }
 
+_LOGGER = logging.getLogger(__name__)
+
+# Upper bound for waiting on the recorder; a full backfill import is far faster.
+_RECORDER_WAIT_SECONDS = 120
+
 # How far back to look for the cumulative sum preceding a re-import window.
 _SUM_LOOKBACK = timedelta(days=31)
 _EPOCH = datetime(2000, 1, 1, tzinfo=UTC)
+
+
+class PriceKind(StrEnum):
+    """Which configured price applies to a series."""
+
+    PURCHASE = "purchase"
+    FEED_IN = "feed_in"
+
+
+# Suffix of the derived money statistic, appended to the energy statistic id.
+# Part of the public contract like statistic_id_for (users select it in the Energy dashboard).
+COST_SUFFIX: dict[PriceKind, str] = {
+    PriceKind.PURCHASE: "_cost",
+    PriceKind.FEED_IN: "_compensation",
+}
+_COST_NAME: dict[PriceKind, str] = {
+    PriceKind.PURCHASE: "cost",
+    PriceKind.FEED_IN: "compensation",
+}
+# Feature id fragments of feed-in series. Only the consumption series was seen
+# live ("POWER_ACTIVE_PURCHASE_CONSUMPTION"), so this follows the portal's
+# naming scheme and the OBIS-like "(-)" prefix of the display name.
+_FEED_IN_MARKERS = ("SUPPLY", "DELIVERY", "FEED")
 
 
 @dataclass(frozen=True)
@@ -64,6 +101,25 @@ def statistic_id_for(location_no: str, feature_id: str) -> str:
     while "__" in object_id:
         object_id = object_id.replace("__", "_")
     return f"{DOMAIN}:{object_id.strip('_')}"
+
+
+def price_kind(feature_id: str, display_name: str) -> PriceKind | None:
+    """Purchase or feed-in series, or None if no price applies (unknown direction)."""
+    upper = feature_id.upper()
+    if "PURCHASE" in upper or display_name.startswith("(+)"):
+        return PriceKind.PURCHASE
+    if any(marker in upper for marker in _FEED_IN_MARKERS) or display_name.startswith("(-)"):
+        return PriceKind.FEED_IN
+    return None
+
+
+def cost_statistic_id_for(statistic_id: str, kind: PriceKind) -> str:
+    """Id of the money statistic derived from an energy statistic."""
+    return f"{statistic_id}{COST_SUFFIX[kind]}"
+
+
+def cost_statistic_name(energy_name: str, kind: PriceKind) -> str:
+    return f"{energy_name} {_COST_NAME[kind]}"
 
 
 def _unique_utc(readings: list[Reading]) -> dict[tuple[datetime, datetime], float]:
@@ -126,6 +182,38 @@ def build_statistics(
     return rows, running
 
 
+def build_cost_statistics(
+    hourly_kwh: list[tuple[datetime, float]], price: float, base_sum: float
+) -> tuple[list[StatisticData], float]:
+    """Cumulative money rows from hourly kWh at a fixed price per kWh."""
+    return build_statistics([(start, round(kwh * price, 6)) for start, kwh in hourly_kwh], base_sum)
+
+
+def to_kwh(value: float, unit: str) -> float:
+    """Converts a value in a portal energy unit (see UNIT_MAP) to kWh."""
+    return EnergyConverter.convert(value, UNIT_MAP[unit][0], UnitOfEnergy.KILO_WATT_HOUR)
+
+
+async def async_wait_for_recorder(hass: HomeAssistant) -> bool:
+    """Waits until everything queued to the recorder so far is committed.
+
+    Recorder.async_block_till_done() is not enough: it returns at once when the
+    queue is empty, which is also the case while the recorder thread is still
+    running the last import task. A SynchronizeTask is processed strictly after
+    that task (FIFO, commit before). Returns False if the recorder did not get
+    there in time (e.g. it is shutting down).
+    """
+    future: asyncio.Future[None] = hass.loop.create_future()
+    get_instance(hass).queue_task(SynchronizeTask(future))
+    try:
+        async with asyncio.timeout(_RECORDER_WAIT_SECONDS):
+            await future
+    except TimeoutError:
+        _LOGGER.warning("Recorder did not finish pending imports within %s s", _RECORDER_WAIT_SECONDS)
+        return False
+    return True
+
+
 async def async_get_last_statistic_start(hass: HomeAssistant, statistic_id: str) -> datetime | None:
     """Start of the newest imported hour, or None if nothing was imported yet."""
     result = await get_instance(hass).async_add_executor_job(
@@ -154,6 +242,48 @@ async def async_get_sum_before(hass: HomeAssistant, statistic_id: str, before: d
         if rows:
             return float(cast(float, rows[-1].get("sum") or 0.0))
     return 0.0
+
+
+async def async_get_hourly_states(
+    hass: HomeAssistant, statistic_id: str, start: datetime
+) -> list[tuple[datetime, float]]:
+    """Hourly values (the `state` written by async_import_statistics) from `start` on."""
+    result = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        start,
+        None,
+        {statistic_id},
+        "hour",
+        None,
+        {"state"},
+    )
+    return [
+        (dt_util.utc_from_timestamp(row["start"]), float(cast(float, row.get("state") or 0.0)))
+        for row in result.get(statistic_id, [])
+    ]
+
+
+def async_import_cost_statistics(
+    hass: HomeAssistant,
+    statistic_id: str,
+    name: str,
+    currency: str,
+    rows: list[StatisticData],
+) -> None:
+    """Queues money rows for import (unit = currency, no unit class, like Tibber)."""
+    if not rows:
+        return
+    metadata = StatisticMetaData(
+        mean_type=StatisticMeanType.NONE,
+        has_sum=True,
+        name=name,
+        source=DOMAIN,
+        statistic_id=statistic_id,
+        unit_class=None,
+        unit_of_measurement=currency,
+    )
+    async_add_external_statistics(hass, metadata, rows)
 
 
 def async_import_statistics(

@@ -14,6 +14,12 @@ DOMAIN = "mainzer_netze"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 
+# --- Options: energy prices in the HA currency per kWh (optional) ---
+CONF_PURCHASE_PRICE = "purchase_price"
+CONF_FEED_IN_PRICE = "feed_in_price"
+# One-shot checkbox of the options flow, never stored in the options.
+CONF_RECALCULATE_COSTS = "recalculate_costs"
+
 # --- Portal ---
 BASE_URL = "https://msb.mainzer-netze.de/ems/swmn/fo/portal"
 # The portal works in local German time; all value ranges are requested in it.

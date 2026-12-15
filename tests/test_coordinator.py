@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.components.recorder.statistics import get_metadata, statistics_during_period
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -23,7 +23,7 @@ from custom_components.mainzer_netze.api import (
     MainzerNetzeAuthError,
     MainzerNetzeConnectionError,
 )
-from custom_components.mainzer_netze.const import DOMAIN, PORTAL_TZ
+from custom_components.mainzer_netze.const import CONF_PURCHASE_PRICE, DOMAIN, PORTAL_TZ
 from custom_components.mainzer_netze.coordinator import MainzerNetzeCoordinator, fetch_window
 
 from .fake_portal import FEATURE_ID, INDICATOR_ID
@@ -84,18 +84,18 @@ def _coordinator(hass: HomeAssistant, entry: MockConfigEntry, client: FakeClient
     return coordinator
 
 
-async def _sums(hass: HomeAssistant) -> list[tuple[datetime, float]]:
+async def _sums(hass: HomeAssistant, statistic_id: str = STATISTIC_ID) -> list[tuple[datetime, float]]:
     stats = await get_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,
         datetime(2020, 1, 1, tzinfo=UTC),
         None,
-        {STATISTIC_ID},
+        {statistic_id},
         "hour",
         None,
         {"sum"},
     )
-    return [(datetime.fromtimestamp(r["start"], UTC), r["sum"]) for r in stats.get(STATISTIC_ID, [])]
+    return [(datetime.fromtimestamp(r["start"], UTC), r["sum"]) for r in stats.get(statistic_id, [])]
 
 
 def _assert_continuous(sums: list[tuple[datetime, float]]) -> None:
@@ -241,3 +241,72 @@ async def test_now_uses_portal_timezone(hass: HomeAssistant, entry: MockConfigEn
         mock_dt.now.return_value = local(2026, 11, 14)
         assert coordinator._now() == local(2026, 11, 14)
         mock_dt.now.assert_called_once_with(PORTAL_TZ)
+
+
+# --- cost statistics ---
+
+COST_ID = f"{STATISTIC_ID}_cost"
+PRICE = 0.3367
+
+
+@pytest.fixture
+def priced_entry(hass: HomeAssistant) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=ENTRY_DATA, unique_id="user@example.com", options={CONF_PURCHASE_PRICE: PRICE}
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def test_no_cost_statistic_without_price(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    coordinator = _coordinator(hass, entry, FakeClient(), local(2026, 11, 13, 10))
+    await coordinator.async_refresh()
+    await async_wait_recording_done(hass)
+    assert await _sums(hass, COST_ID) == []
+    assert coordinator.cost_statistic_id(coordinator.data[INDICATOR_ID].features[FEATURE_ID]) is None
+
+
+async def test_cost_statistic_follows_energy(hass: HomeAssistant, priced_entry: MockConfigEntry) -> None:
+    client = FakeClient(make_details(local(2026, 11, 1), local(2026, 11, 13)))
+    coordinator = _coordinator(hass, priced_entry, client, local(2026, 11, 13, 10))
+    await coordinator.async_refresh()
+    await async_wait_recording_done(hass)
+
+    energy, cost = await _sums(hass), await _sums(hass, COST_ID)
+    assert [h for h, _ in cost] == [h for h, _ in energy]
+    assert cost[-1][1] == pytest.approx(energy[-1][1] * PRICE)
+    assert coordinator.cost_statistic_id(coordinator.data[INDICATOR_ID].features[FEATURE_ID]) == COST_ID
+    meta = await get_instance(hass).async_add_executor_job(
+        lambda: get_metadata(hass, statistic_ids={COST_ID})
+    )
+    assert meta[COST_ID][1]["unit_of_measurement"] == hass.config.currency
+
+    # Next day: the new hours are priced, the sum continues without a jump.
+    client.details = make_details(local(2026, 11, 1), local(2026, 11, 14))
+    coordinator._now = lambda: local(2026, 11, 14, 10)  # type: ignore[method-assign]
+    await coordinator.async_refresh()
+    await async_wait_recording_done(hass)
+    energy, cost = await _sums(hass), await _sums(hass, COST_ID)
+    assert len(cost) == len(energy) == 13 * 24
+    for (_, prev), (_, value) in itertools.pairwise(cost):
+        assert value == pytest.approx(prev + PRICE)
+
+
+async def test_price_change_keeps_older_costs(hass: HomeAssistant, priced_entry: MockConfigEntry) -> None:
+    client = FakeClient(make_details(local(2026, 11, 1), local(2026, 11, 13)))
+    await _coordinator(hass, priced_entry, client, local(2026, 11, 13, 10)).async_refresh()
+    await async_wait_recording_done(hass)
+    first = await _sums(hass, COST_ID)
+
+    hass.config_entries.async_update_entry(priced_entry, options={CONF_PURCHASE_PRICE: 0.5})
+    client.details = make_details(local(2026, 11, 1), local(2026, 11, 14))
+    await _coordinator(hass, priced_entry, client, local(2026, 11, 14, 10)).async_refresh()
+    await async_wait_recording_done(hass)
+    cost = dict(await _sums(hass, COST_ID))
+
+    # Hours before the refetch window (from 10.11.) keep the old price ...
+    kept = local(2026, 11, 10).astimezone(UTC) - timedelta(hours=1)
+    assert cost[kept] == pytest.approx(dict(first)[kept])
+    # ... the window and the new day use the new price.
+    last = max(cost)
+    assert cost[last] - cost[last - timedelta(hours=1)] == pytest.approx(0.5)

@@ -14,7 +14,8 @@ public API; **read `PROTOCOL.md` before touching `api.py`.**
   `scripts/test_live.py` (~8 requests), never loops/bursts.
 - **No personal data in the repo**: credentials only in `.env` (gitignored); test fixtures must stay
   anonymized (fake name, `DE0000…0001` metering point, `00000000-…` UUIDs).
-- **`statistic_id` format is a public contract** (`statistic_id_for`); changing it orphans user history.
+- **`statistic_id` format is a public contract** (`statistic_id_for`, plus the `COST_SUFFIX` of the
+  cost statistics); changing it orphans user history.
 - **Keep docs in sync**: user-facing behavior → `README.md` (entities, examples, robustness);
   dev workflow → `DEVELOPMENT.md`; portal facts → `PROTOCOL.md`.
 
@@ -23,9 +24,9 @@ public API; **read `PROTOCOL.md` before touching `api.py`.**
 | File | Responsibility |
 |---|---|
 | `api.py` | aiohttp client, **no HA imports**. Login/logout, throttle, retries, structural response validation + one re-login, pure parsers (`parse_*`, `split_range`, `build_value_request`) |
-| `statistics.py` | Readings → hourly buckets (UTC) → cumulative `StatisticData`; recorder lookups/import |
+| `statistics.py` | Readings → hourly buckets (UTC) → cumulative `StatisticData`; recorder lookups/import; cost statistics (`*_cost`/`*_compensation`) derived from the energy statistic |
 | `coordinator.py` | Update cycle: skip if data current → login → initData per meter → fetch window → chunked import → logout. Maps errors to `ConfigEntryAuthFailed` / `UpdateFailed` |
-| `config_flow.py` | User step (validates login + ≥1 meter), reauth. unique_id = lowercased username |
+| `config_flow.py` | User step (validates login + ≥1 meter), reauth, options flow (prices, one-shot "recalculate costs"; saving reloads). unique_id = lowercased username |
 | `sensor.py` | Summary sensors only (last complete day, data until, last import) |
 | `diagnostics.py` | Redacts credentials, names, metering point id, statistic ids |
 | `const.py` | All tunables (intervals, chunk size, retry delays, refetch days) |
@@ -56,6 +57,11 @@ CI (`.github/workflows/`) runs ruff, mypy, pytest, hassfest and HACS validation.
   wall-clock time and ignore `fold` → normalize to UTC before subtracting, comparing or using as dict keys.
   Wall-clock arithmetic on `ZoneInfo` datetimes is fine for "same local time N days earlier".
   Portal TZ is fixed `Europe/Berlin` (`PORTAL_TZ`), independent of HA's TZ.
+- **Costs**: the Energy dashboard rejects fixed/entity prices for external statistics, hence derived
+  money statistics (currency unit, `unit_class=None`, like Tibber). They are computed from the
+  recorder after the energy import, so wait with `async_wait_for_recorder()` first:
+  `Recorder.async_block_till_done()` returns early while the last import task is still running.
+  Price changes only affect the refetch window onward; full rebuild = clear + reload (options flow).
 - **HA ≥ 2026.10 idioms**: `probatio` (not voluptuous) for schemas, `entry.runtime_data`,
   `StatisticMetaData(mean_type=…, unit_class=…)`, `async_create_clientsession(hass)` per entry
   (own cookie jar – required, the portal uses a session cookie).
