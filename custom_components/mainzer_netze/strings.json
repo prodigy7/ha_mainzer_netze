@@ -41,5 +41,23 @@
         "name": "{series} last day"
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Energy prices",
+        "description": "Optional prices for the cost statistics in the Energy dashboard. Home Assistant does not allow a fixed price for imported meter data, so the integration creates a ready-made cost statistic from your consumption. Leave a field empty to keep no cost statistic for it.",
+        "data": {
+          "purchase_price": "Purchase price",
+          "feed_in_price": "Feed-in compensation",
+          "recalculate_costs": "Recalculate all past costs"
+        },
+        "data_description": {
+          "purchase_price": "Energy price per kWh, e.g. 0.3367. Applies to all hours imported from now on; a new price does not change already calculated hours.",
+          "feed_in_price": "Compensation per kWh fed into the grid (only for meters with a feed-in series).",
+          "recalculate_costs": "Deletes the cost statistics and recalculates the whole history with the prices above, e.g. after a typo or when the price has not changed since the meter was installed."
+        }
+      }
+    }
   }
 }

@@ -15,13 +15,18 @@ from pytest_homeassistant_custom_component.components.recorder.common import asy
 from custom_components.mainzer_netze.api import Reading, parse_readings
 from custom_components.mainzer_netze.statistics import (
     DayTotal,
+    PriceKind,
     aggregate_hourly,
     async_get_last_statistic_start,
     async_get_sum_before,
     async_import_statistics,
+    build_cost_statistics,
     build_statistics,
+    cost_statistic_id_for,
     last_complete_day,
+    price_kind,
     statistic_id_for,
+    to_kwh,
 )
 
 from .fake_portal import FEATURE_ID, INDICATOR_ID
@@ -126,3 +131,39 @@ def _reading(start: datetime, minutes: int, value: float) -> Reading:
 def test_aggregate_hourly_native_hour_granularity() -> None:
     start = datetime(2026, 11, 12, 5, tzinfo=UTC)
     assert aggregate_hourly([_reading(start, 60, 2.0)]) == [(start, 2.0)]
+
+
+# --- costs ---
+
+
+@pytest.mark.parametrize(
+    ("feature_id", "display_name", "expected"),
+    [
+        ("POWER_ACTIVE_PURCHASE_CONSUMPTION", "(+) Elektrizität: Wirkenergie", PriceKind.PURCHASE),
+        ("POWER_ACTIVE_SUPPLY_FEED_IN", "(-) Elektrizität: Wirkenergie", PriceKind.FEED_IN),
+        ("SOMETHING_ELSE", "(-) Einspeisung", PriceKind.FEED_IN),
+        ("GAS_VOLUME", "Gas: Volumen", None),
+    ],
+)
+def test_price_kind(feature_id: str, display_name: str, expected: PriceKind | None) -> None:
+    assert price_kind(feature_id, display_name) is expected
+
+
+def test_cost_statistic_id_is_valid() -> None:
+    assert cost_statistic_id_for(STATISTIC_ID, PriceKind.PURCHASE) == f"{STATISTIC_ID}_cost"
+    assert valid_statistic_id(cost_statistic_id_for(STATISTIC_ID, PriceKind.FEED_IN))
+
+
+def test_build_cost_statistics_prices_each_hour() -> None:
+    hours = [datetime(2026, 11, 12, h, tzinfo=UTC) for h in range(3)]
+    rows, total = build_cost_statistics(list(zip(hours, [1.0, 0.5, 2.0], strict=True)), 0.3367, 10.0)
+    assert [r["state"] for r in rows] == pytest.approx([0.3367, 0.16835, 0.6734])
+    assert [r["sum"] for r in rows] == pytest.approx([10.3367, 10.50505, 11.17845])
+    assert total == pytest.approx(11.17845)
+
+
+@pytest.mark.parametrize(
+    ("value", "unit", "kwh"), [(1500.0, "Wh", 1.5), (2.0, "kWh", 2.0), (0.001, "MWh", 1.0)]
+)
+def test_to_kwh(value: float, unit: str, kwh: float) -> None:
+    assert to_kwh(value, unit) == pytest.approx(kwh)

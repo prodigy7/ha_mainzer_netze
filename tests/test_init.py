@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 
 from custom_components.mainzer_netze.api import MainzerNetzeAuthError, MainzerNetzeConnectionError
-from custom_components.mainzer_netze.const import DOMAIN
+from custom_components.mainzer_netze.const import CONF_PURCHASE_PRICE, DOMAIN
 from custom_components.mainzer_netze.diagnostics import async_get_config_entry_diagnostics
 
 from .fake_portal import FEATURE_ID, INDICATOR_ID, PASSWORD, USERNAME
-from .helpers import ENTRY_DATA, HA_FIXTURES, LOCATION_NO, FakeClient, local
+from .helpers import ENTRY_DATA, HA_FIXTURES, LOCATION_NO, STATISTIC_ID, FakeClient, local
 
 pytestmark = HA_FIXTURES
 
@@ -100,3 +103,58 @@ async def test_diagnostics_redacts_personal_data(
         assert secret not in text
     assert diagnostics["last_update_success"] is True
     assert diagnostics["meters"][0]["features"][FEATURE_ID]["last_day"]["value"] == 24.0
+
+
+async def test_options_flow_sets_price_and_recalculates_costs(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    cost_id = f"{STATISTIC_ID}_cost"
+    hass.config_entries.async_update_entry(entry, options={CONF_PURCHASE_PRICE: 0.3})
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+    last_day_id = _entity_id(hass, f"{INDICATOR_ID}_{FEATURE_ID}_last_day")
+    assert hass.states.get(last_day_id).attributes["cost_statistic_id"] == cost_id
+    hours = len(await _cost_sums(hass, cost_id))
+    assert hours > 0
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_PURCHASE_PRICE: 0.4, "recalculate_costs": True}
+    )
+    assert result["data"] == {CONF_PURCHASE_PRICE: 0.4}  # the checkbox is not stored
+    await hass.async_block_till_done()  # options change reloads the entry
+    await async_wait_recording_done(hass)
+    assert entry.state is ConfigEntryState.LOADED
+
+    sums = await _cost_sums(hass, cost_id)
+    assert len(sums) == hours
+    assert sums[-1] == pytest.approx(hours * 0.4)  # whole history at the new price (1 kWh per hour)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_without_price_no_cost_attribute(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    last_day = hass.states.get(_entity_id(hass, f"{INDICATOR_ID}_{FEATURE_ID}_last_day"))
+    assert "cost_statistic_id" not in last_day.attributes
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def _cost_sums(hass: HomeAssistant, statistic_id: str) -> list[float]:
+    stats = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        datetime(2020, 1, 1, tzinfo=UTC),
+        None,
+        {statistic_id},
+        "hour",
+        None,
+        {"sum"},
+    )
+    return [row["sum"] for row in stats.get(statistic_id, [])]

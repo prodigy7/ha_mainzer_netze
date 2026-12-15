@@ -41,5 +41,23 @@
         "name": "{series} letzter Tag"
       }
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Strompreise",
+        "description": "Optionale Preise für die Kostenstatistiken im Energie-Dashboard. Home Assistant erlaubt für importierte Zählerdaten keinen festen Preis, deshalb erzeugt die Integration aus deinem Verbrauch eine fertige Kostenstatistik. Ein leeres Feld bedeutet: keine Kostenstatistik dafür.",
+        "data": {
+          "purchase_price": "Arbeitspreis Bezug",
+          "feed_in_price": "Einspeisevergütung",
+          "recalculate_costs": "Alle bisherigen Kosten neu berechnen"
+        },
+        "data_description": {
+          "purchase_price": "Preis pro kWh, z. B. 0.3367. Gilt für alle ab jetzt importierten Stunden; ein neuer Preis ändert bereits berechnete Stunden nicht.",
+          "feed_in_price": "Vergütung pro eingespeister kWh (nur bei Zählern mit Einspeisung).",
+          "recalculate_costs": "Löscht die Kostenstatistiken und berechnet die gesamte Historie mit den Preisen oben neu, z. B. nach einem Tippfehler oder wenn der Preis seit Zählereinbau gleich geblieben ist."
+        }
+      }
+    }
   }
 }

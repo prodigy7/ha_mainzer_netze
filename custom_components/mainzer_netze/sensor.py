@@ -150,7 +150,10 @@ class LastDaySensor(MainzerNetzeEntity, SensorEntity):
         state = self._feature_state
         if state is None:
             return None
-        return {
+        attributes: dict[str, Any] = {
             "date": state.last_day.day.isoformat() if state.last_day else None,
             "statistic_id": state.statistic_id,
         }
+        if (cost_id := self.coordinator.cost_statistic_id(state)) is not None:
+            attributes["cost_statistic_id"] = cost_id
+        return attributes

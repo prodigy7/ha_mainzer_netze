@@ -56,12 +56,38 @@ Per meter, one device "Mainzer Netze \<object name\>" with:
 
 | Entity | Description |
 |---|---|
-| `sensor.*_last_day` (one per series, e.g. "(+) Elektrizität: Wirkenergie last day") | Total of the most recent *complete* day, attribute `date` says which day, attribute `statistic_id` names the matching statistic |
+| `sensor.*_last_day` (one per series, e.g. "(+) Elektrizität: Wirkenergie last day") | Total of the most recent *complete* day, attribute `date` says which day, attribute `statistic_id` names the matching statistic, attribute `cost_statistic_id` the cost statistic (only with a price configured) |
 | `sensor.*_data_available_until` | End of the newest value available on the portal |
 | `sensor.*_last_portal_import` | When the operator last imported data (diagnostic) |
 
 Plus one external statistic per series, e.g.
-`mainzer_netze:de0000…0001_power_active_purchase_consumption` (hourly sums in kWh).
+`mainzer_netze:de0000…0001_power_active_purchase_consumption` (hourly sums in kWh), and with a
+price configured (see [Energy costs](#energy-costs)) a matching money statistic with the suffix
+`_cost` (purchase) or `_compensation` (feed-in), in your Home Assistant currency.
+
+### Energy costs
+
+Home Assistant does not allow a fixed price or a price entity for *imported* statistics like
+these ("Entity or number price is not supported for external statistics. Use stat_cost
+instead"). Instead, the integration can create a ready-made cost statistic:
+
+1. **Settings → Devices & Services → Mainzer Netze → Configure**: enter your energy price per
+   kWh (e.g. `0.3367`) and, for meters with feed-in, the feed-in compensation.
+2. **Settings → Dashboards → Energy → Electricity grid**, edit the consumption, choose
+   **Use an entity tracking the total costs** and pick the statistic
+   "\<object name\> (+) Elektrizität: Wirkenergie cost".
+
+How the costs are calculated:
+
+- Costs are derived hour by hour from the imported consumption (no extra portal requests).
+- When a price is entered for the first time, the whole existing history is priced with it.
+- A **price change** applies to newly imported hours (plus the 2-day re-fetch window, see
+  below); already calculated hours keep their old price, so your cost history stays correct.
+- **Recalculate all past costs** (checkbox in the same dialog) deletes the cost statistics and
+  prices the whole history again with the current price, e.g. after a typo.
+- Only the price per kWh is covered; a monthly base fee is not part of the Energy dashboard.
+- Purchase vs. feed-in is recognized from the series (`PURCHASE` in the id or "(+)" in the
+  name vs. `SUPPLY`/`DELIVERY`/`FEED` or "(-)"); series with neither get no cost statistic.
 
 ### Usage examples
 
