@@ -80,6 +80,8 @@ instead"). Instead, the integration can create a ready-made cost statistic:
 How the costs are calculated:
 
 - Costs are derived hour by hour from the imported consumption (no extra portal requests).
+- While Home Assistant is starting, the cost update waits until the start has finished, so the
+  integration never delays the startup.
 - When a price is entered for the first time, the whole existing history is priced with it.
 - A **price change** applies to newly imported hours (plus the 2-day re-fetch window, see
   below); already calculated hours keep their old price, so your cost history stays correct.
