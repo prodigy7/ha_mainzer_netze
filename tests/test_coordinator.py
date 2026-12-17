@@ -10,7 +10,8 @@ import pytest
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import get_metadata, statistics_during_period
 from homeassistant.config_entries import SOURCE_REAUTH
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import CoreState, HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 
@@ -310,3 +311,29 @@ async def test_price_change_keeps_older_costs(hass: HomeAssistant, priced_entry:
     # ... the window and the new day use the new price.
     last = max(cost)
     assert cost[last] - cost[last - timedelta(hours=1)] == pytest.approx(0.5)
+
+
+async def test_costs_wait_for_ha_start(hass: HomeAssistant, priced_entry: MockConfigEntry) -> None:
+    """The recorder writes nothing until HA has started, and HA starts only after our setup.
+
+    Waiting for the recorder during setup therefore blocked the startup until the
+    recorder wait timed out. Costs must instead follow right after the start.
+    """
+    client = FakeClient(make_details(local(2026, 11, 1), local(2026, 11, 13)))
+    coordinator = _coordinator(hass, priced_entry, client, local(2026, 11, 13, 10))
+    hass.set_state(CoreState.starting)
+    with patch("custom_components.mainzer_netze.coordinator.async_wait_for_recorder") as wait:
+        await coordinator.async_refresh()
+    wait.assert_not_called()
+    assert coordinator.last_update_success
+    await async_wait_recording_done(hass)
+    assert await _sums(hass)
+    assert await _sums(hass, COST_ID) == []
+
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+    energy, cost = await _sums(hass), await _sums(hass, COST_ID)
+    assert [h for h, _ in cost] == [h for h, _ in energy]
+    assert cost[-1][1] == pytest.approx(energy[-1][1] * PRICE)

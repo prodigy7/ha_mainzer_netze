@@ -17,8 +17,9 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.unit_conversion import EnergyConverter
 
@@ -141,6 +142,7 @@ class MainzerNetzeCoordinator(DataUpdateCoordinator[MainzerNetzeData]):
         }
         self._meters: list[Meter] | None = None
         self._unsupported_units_logged: set[str] = set()
+        self._costs_after_start: CALLBACK_TYPE | None = None
 
     def _now(self) -> datetime:
         return datetime.now(PORTAL_TZ)
@@ -195,9 +197,35 @@ class MainzerNetzeCoordinator(DataUpdateCoordinator[MainzerNetzeData]):
                 continue
             prev_state = previous.features.get(feature.feature_id) if previous else None
             state = await self._async_update_feature(details, feature, prev_state)
-            await self._async_update_cost(details, state)
+            if self.hass.state is CoreState.running:
+                await self._async_update_cost(details, state)
+            else:
+                self._schedule_costs_after_start()
             states[feature.feature_id] = state
         return states
+
+    def _schedule_costs_after_start(self) -> None:
+        """Defers the cost update until Home Assistant has started.
+
+        The recorder writes nothing before HA has started, and HA starts only
+        after every config entry is set up. Waiting for the recorder during our
+        setup would therefore block the whole startup until the wait times out.
+        """
+        if self._costs_after_start is None:
+            self._costs_after_start = async_at_started(self.hass, self._async_update_costs_after_start)
+            self.config_entry.async_on_unload(self._cancel_costs_after_start)
+
+    def _cancel_costs_after_start(self) -> None:
+        if self._costs_after_start is not None:
+            self._costs_after_start()
+            self._costs_after_start = None
+
+    async def _async_update_costs_after_start(self, _hass: HomeAssistant) -> None:
+        """Derives the costs deferred during startup (no portal access)."""
+        self._costs_after_start = None
+        for meter_state in (self.data or {}).values():
+            for state in meter_state.features.values():
+                await self._async_update_cost(meter_state.details, state)
 
     def cost_statistic_id(self, state: FeatureState) -> str | None:
         """Id of the money statistic kept for a series, or None without a matching price."""

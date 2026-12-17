@@ -62,6 +62,9 @@ CI (`.github/workflows/`) runs ruff, mypy, pytest, hassfest and HACS validation.
   recorder after the energy import, so wait with `async_wait_for_recorder()` first:
   `Recorder.async_block_till_done()` returns early while the last import task is still running.
   Price changes only affect the refetch window onward; full rebuild = clear + reload (options flow).
+  **Never wait for the recorder before HA has started**: the recorder processes no task until
+  `EVENT_HOMEASSISTANT_STARTED`, and HA starts only after our setup, so the wait blocked startup
+  for the full 120 s timeout. During startup the cost update is deferred via `async_at_started`.
 - **HA ≥ 2026.10 idioms**: `probatio` (not voluptuous) for schemas, `entry.runtime_data`,
   `StatisticMetaData(mean_type=…, unit_class=…)`, `async_create_clientsession(hass)` per entry
   (own cookie jar – required, the portal uses a session cookie).
